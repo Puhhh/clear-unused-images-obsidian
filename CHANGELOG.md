@@ -4,6 +4,14 @@ All notable changes to this fork are documented in this file.
 
 ## [Unreleased]
 
+## [1.11.1] - 2026-12-06
+
+### Security
+
+- Updated development dependencies and the Obsidian ESLint plugin to resolve current security advisories while preserving plugin behavior and Obsidian 1.8.10 compatibility.
+- Preserved the previous effective lint rule severities and options across the ESLint plugin update.
+- Updated SDL's pinned Node ESLint plugin through a scoped override to remove vulnerable `minimatch`; the full dependency audit remains mandatory.
+
 ## [1.11.0] - 2026-08-24
 
 ### Added
