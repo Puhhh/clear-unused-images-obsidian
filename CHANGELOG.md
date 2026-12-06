@@ -4,11 +4,11 @@ All notable changes to this fork are documented in this file.
 
 ## [Unreleased]
 
+## [1.11.1] - 2026-12-06
+
 ### Added
 
 - Added optional development support links; all plugin features remain free.
-
-## [1.11.1] - 2026-12-06
 
 ### Security
 
