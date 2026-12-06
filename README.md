@@ -1,7 +1,7 @@
 # Clear Unused Images Plus
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-1.11.0-blue)](./manifest.json)
+[![Version](https://img.shields.io/badge/version-1.11.1-blue)](./manifest.json)
 [![Obsidian](https://img.shields.io/badge/Obsidian-1.8.10%2B-7c3aed?logo=obsidian&logoColor=white)](https://obsidian.md/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Tests](https://img.shields.io/badge/tests-vitest-6E9F18?logo=vitest&logoColor=white)](https://vitest.dev/)
@@ -175,6 +175,8 @@ npm run build
 
 - `npm ci` installs the locked dependency set used by CI and release builds.
 - `npm install` is fine when you intentionally update dependencies.
+- `eslint.config.mjs` preserves the previous lint policy where the updated plugin relaxes its recommended defaults.
+- A scoped override updates SDL's pinned `eslint-plugin-n` to `17.22.0`, removing its vulnerable `minimatch` dependency. Remove it once SDL ships a safe dependency.
 - `npm run dev` builds in watch mode.
 - `npm test` runs the Vitest suite.
 - `npm run build` creates the production `main.js` bundle.
