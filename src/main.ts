@@ -4,6 +4,8 @@ import { OzanClearImagesSettings, DEFAULT_SETTINGS, normalizeDeleteOption } from
 import { LogsModal } from './modals';
 import { CleanupReviewModal } from './reviewModal';
 import * as Util from './util';
+import { createReviewUnits, matchesSnapshot, selectedReviewUnits, type ReviewUnit } from './cleanupReview';
+import { ManualCleanupGuard, type FileDeletionCheck } from './manualCleanup';
 import { shouldClearEmptyFoldersAfterAttachmentCleanup } from './cleanupFlow';
 import { createPeriodicCleanupScheduler, createVaultLoadCleanupScheduler } from './startupCleanup';
 import {
@@ -23,7 +25,7 @@ interface FolderCleanupResult {
 }
 
 export default class OzanClearImages extends Plugin {
-    settings: OzanClearImagesSettings;
+    settings: OzanClearImagesSettings = { ...DEFAULT_SETTINGS };
     ribbonIconEl: HTMLElement | undefined = undefined;
     startupCleanupScheduled = false;
     periodicCleanupTimerId: number | undefined = undefined;
@@ -78,7 +80,6 @@ export default class OzanClearImages extends Plugin {
             ...DEFAULT_SETTINGS,
             ...settingsOverride,
             deleteOption: normalizeDeleteOption(settingsOverride.deleteOption),
-            reviewImageFolderCleanup: settingsOverride.reviewImageFolderCleanup !== false,
         };
     }
 
@@ -223,7 +224,12 @@ export default class OzanClearImages extends Plugin {
         }
 
         this.cleanupInProgress = true;
+        const manual = origin === 'manual' && interactive;
+        let guard: ManualCleanupGuard | undefined;
         try {
+            guard = manual ? new ManualCleanupGuard(this.app, () => this.settings) : undefined;
+            const assertInitialStable = guard?.begin();
+            const reviewedEmptyFolderCleanup = this.settings.clearEmptyFoldersAfterImageCleanup;
             let attachmentFolderPlan: AttachmentFolderPlan = {
                 deletableFolders: [],
                 protectedFolders: [],
@@ -232,7 +238,7 @@ export default class OzanClearImages extends Plugin {
                 parentFolderPaths: [],
             };
             if (canProcessAtomicFolders && configuredFolderRules.trim() !== '') {
-                attachmentFolderPlan = await planAttachmentFolders(this.app, this.settings, folderRuleScope);
+                attachmentFolderPlan = await planAttachmentFolders(this.app, this.settings, folderRuleScope, manual);
                 if (attachmentFolderPlan.validationError) {
                     new Notice(attachmentFolderPlan.validationError);
                     return;
@@ -243,59 +249,98 @@ export default class OzanClearImages extends Plugin {
                     ? []
                     : attachmentFolderPlan.parentFolderPaths;
 
-            const { unusedAttachments, excludedAttachments } = await Util.getUnusedAttachments(
-                this.app,
-                type,
-                this,
-                attachmentFolderPlan.candidateFolderPaths
-            );
+            const { unusedAttachments, excludedAttachments } = manual
+                ? await Util.getUnusedAttachments(this.app, type, this, attachmentFolderPlan.candidateFolderPaths, true)
+                : await Util.getUnusedAttachments(this.app, type, this, attachmentFolderPlan.candidateFolderPaths);
+            assertInitialStable?.();
+            const reviewedParents = new Map<string, TFolder>();
+            if (manual) {
+                for (const path of plannedParentFolderPaths) {
+                    const parent = this.app.vault.getAbstractFileByPath(path);
+                    if (parent instanceof TFolder) reviewedParents.set(path, parent);
+                }
+                for (const file of unusedAttachments) if (file.parent) reviewedParents.set(file.parent.path, file.parent);
+            }
             const deletableItemCount = unusedAttachments.length + attachmentFolderPlan.deletableFolders.length;
             const protectedItemCount = excludedAttachments.length + attachmentFolderPlan.protectedFolders.length;
             if (deletableItemCount > 0) {
-                const shouldReviewImageCleanup =
-                    type === 'image' &&
-                    canProcessAtomicFolders &&
-                    configuredFolderRules.trim() !== '' &&
-                    this.settings.reviewImageFolderCleanup !== false;
-                if ((type === 'all' && interactive) || shouldReviewImageCleanup) {
-                    const reviewAccepted = await new CleanupReviewModal(this.app, {
+                let selectedFiles = unusedAttachments;
+                let selectedFolders = attachmentFolderPlan.deletableFolders;
+                let selectedParents = plannedParentFolderPaths;
+                let units: readonly ReviewUnit[] = [];
+                if (manual) {
+                    units = createReviewUnits(this.app, unusedAttachments, selectedFolders);
+                    const decision = await new CleanupReviewModal(this.app, {
                         cleanupType: type === 'image' ? 'images' : 'attachments',
-                        filePaths: unusedAttachments.map((file) => file.path),
-                        folderItems: attachmentFolderPlan.deletableFolders,
+                        units,
                         emptyParentFolderPaths: plannedParentFolderPaths,
                         excludedFilePaths: excludedAttachments.map((file) => file.path),
                         protectedFolderItems: attachmentFolderPlan.protectedFolders,
                     }).prompt();
-                    if (!reviewAccepted) {
+                    const selected = selectedReviewUnits(units, decision);
+                    if (!selected.length) {
                         new Notice('Cleanup cancelled.');
                         return;
                     }
+                    selectedFiles = selected.filter((unit) => unit.kind === 'file').map((unit) => unit.files[0].file);
+                    selectedFolders = selected.flatMap((unit) => unit.folder ? [unit.folder] : []);
+                    selectedParents = plannedParentFolderPaths.filter((path) => selectedFolders.some((folder) => folder.emptyParentPath === path));
                 }
+                const manualGuard = guard;
+                const checkFile: FileDeletionCheck | undefined = manualGuard ? async (file) => {
+                    const assertStable = manualGuard.begin();
+                    const currentPlan = await planAttachmentFolders(this.app, this.settings, folderRuleScope, true);
+                    if (currentPlan.validationError) throw new Error(currentPlan.validationError);
+                    const current = await Util.getUnusedAttachments(this.app, type, this, currentPlan.candidateFolderPaths, true);
+                    const unit = units.find((candidate) => candidate.kind === 'file' && candidate.files[0].file === file);
+                    return () => {
+                        assertStable();
+                        if (!unit || !matchesSnapshot(this.app, unit.files[0])) return 'file changed since review';
+                        if (!current.unusedAttachments.includes(file)) return 'file became used or protected';
+                        return undefined;
+                    };
+                } : undefined;
 
                 let logs: string[] = [];
                 logs.push(`[+] ${Util.getFormattedDate()}: Clearing started.`);
 
-                const { deletedImages, skippedImages, failedImages, deletedParentFolderPaths, logLines } =
-                    await Util.deleteFilesInTheList(unusedAttachments, this, this.app);
+                const { deletedImages, skippedImages, failedImages, deletedParentFolderPaths, logLines, validationError: fileValidationError } = manual
+                    ? await Util.deleteFilesInTheList(selectedFiles, this, this.app, checkFile)
+                    : await Util.deleteFilesInTheList(selectedFiles, this, this.app);
 
                 logs.push(...logLines);
                 logs.push(`[+] ${deletedImages.toString()} ${type === 'image' ? 'image(s)' : 'attachment(s)'} deleted.`);
                 if (skippedImages > 0) {
-                    logs.push(`[=] ${skippedImages.toString()} excluded file(s) skipped.`);
+                    logs.push(`[=] ${skippedImages.toString()} changed or protected file(s) skipped.`);
                 }
                 if (failedImages > 0) {
                     logs.push(`[!] ${failedImages.toString()} file(s) failed to delete.`);
                 }
 
+                const folderSettings = this.settings;
                 const attachmentFolderDeletionResult =
-                    canProcessAtomicFolders && attachmentFolderPlan.deletableFolders.length > 0
+                    canProcessAtomicFolders && selectedFolders.length > 0 && !fileValidationError
                         ? await deleteReviewedAttachmentFolders(
                               this.app,
-                              this.settings,
-                              attachmentFolderPlan.deletableFolders,
+                              folderSettings,
+                              selectedFolders,
                               attachmentFolderPlan.normalizedRules,
-                              plannedParentFolderPaths,
-                              folderRuleScope
+                              selectedParents,
+                              folderRuleScope,
+                              manualGuard ? {
+                                  begin: () => {
+                                      const assertStable = manualGuard.begin();
+                                      return () => {
+                                          assertStable();
+                                          if (folderSettings !== this.settings) throw new Error('Settings reloaded during folder cleanup; rerun cleanup.');
+                                      };
+                                  },
+                                  parentMatches: (path) => folderSettings === this.settings && reviewedParents.get(path) === this.app.vault.getAbstractFileByPath(path),
+                                  matches: (path) => {
+                                      const unit = units.find((candidate) => candidate.kind === 'folder' && candidate.path === path);
+                                      return !!unit && this.app.vault.getAbstractFileByPath(path) === unit.folderObject && unit.files.every((file) => matchesSnapshot(this.app, file));
+                                  },
+                              } : undefined
                           )
                         : {
                               deletedFolders: 0,
@@ -305,7 +350,9 @@ export default class OzanClearImages extends Plugin {
                               failedParentFolders: 0,
                               skippedParentFolders: 0,
                               logLines: [],
+                              validationError: fileValidationError,
                           };
+                const validationError = fileValidationError ?? attachmentFolderDeletionResult.validationError;
                 logs.push(...attachmentFolderDeletionResult.logLines);
                 if (attachmentFolderDeletionResult.deletedFolders > 0) {
                     logs.push(
@@ -340,6 +387,7 @@ export default class OzanClearImages extends Plugin {
 
                 let folderCleanupResult: FolderCleanupResult | null = null;
                 if (
+                    !validationError && (!manual || reviewedEmptyFolderCleanup) &&
                     shouldClearEmptyFoldersAfterAttachmentCleanup({
                         cleanupType: type,
                         deletedFiles: deletedImages,
@@ -348,6 +396,8 @@ export default class OzanClearImages extends Plugin {
                 ) {
                     folderCleanupResult = await this.deleteUnusedFolders({
                         candidateFolderPaths: new Set(deletedParentFolderPaths),
+                        revalidate: manual,
+                        reviewedParents,
                     });
                     logs.push(...folderCleanupResult.logLines);
                 }
@@ -358,15 +408,19 @@ export default class OzanClearImages extends Plugin {
                     failedImages +
                     attachmentFolderDeletionResult.failedFolders +
                     attachmentFolderDeletionResult.failedParentFolders;
-                if (deletionErrors > 0) {
+                if (validationError) {
+                    new Notice(`Cleanup stopped after ${deletedImages.toString()} file(s) and ${attachmentFolderDeletionResult.deletedFolders.toString()} folder(s) were deleted: ${validationError}`);
+                } else if (deletionErrors > 0) {
                     new Notice(`Cleanup finished with ${deletionErrors.toString()} deletion error(s). Check logs.`);
                 } else if (
-                    attachmentFolderDeletionResult.skippedFolders > 0 ||
+                    skippedImages > 0 || attachmentFolderDeletionResult.skippedFolders > 0 ||
                     attachmentFolderDeletionResult.skippedParentFolders > 0
                 ) {
                     new Notice(
-                        `Cleanup finished, but a planned ${atomicFolderLabel} or its parent was kept after revalidation. Check logs and rerun cleanup.`
+                        'Cleanup finished, but a selected file, folder, or parent was kept after revalidation. Check logs and rerun cleanup.'
                     );
+                } else if (folderCleanupResult?.skippedFolders) {
+                    new Notice('Cleanup finished, but a parent folder was kept after revalidation. Check logs.');
                 } else if (folderCleanupResult?.failedFolders) {
                     new Notice(
                         `Image cleanup finished with ${folderCleanupResult.failedFolders.toString()} folder deletion error(s). Check logs.`
@@ -396,11 +450,11 @@ export default class OzanClearImages extends Plugin {
                 }
 
                 if (
-                    this.settings.logsModal ||
+                    this.settings.logsModal || validationError || skippedImages > 0 ||
                     deletionErrors > 0 ||
                     attachmentFolderDeletionResult.skippedFolders > 0 ||
                     attachmentFolderDeletionResult.skippedParentFolders > 0 ||
-                    (folderCleanupResult?.failedFolders ?? 0) > 0
+                    (folderCleanupResult?.failedFolders ?? 0) > 0 || (folderCleanupResult?.skippedFolders ?? 0) > 0
                 ) {
                     const modal = new LogsModal(logs, this.app);
                     modal.open();
@@ -415,8 +469,7 @@ export default class OzanClearImages extends Plugin {
                 if (interactive) {
                     await new CleanupReviewModal(this.app, {
                         cleanupType: type === 'image' ? 'images' : 'attachments',
-                        filePaths: [],
-                        folderItems: [],
+                        units: [],
                         excludedFilePaths: excludedAttachments.map((file) => file.path),
                         protectedFolderItems: attachmentFolderPlan.protectedFolders,
                     }).prompt();
@@ -428,11 +481,12 @@ export default class OzanClearImages extends Plugin {
             console.error('Clear unused attachments failed.', error);
             new Notice(`Cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
         } finally {
+            guard?.dispose();
             this.cleanupInProgress = false;
         }
     };
 
-    private deleteUnusedFolders = async (options: { candidateFolderPaths?: ReadonlySet<string> } = {}): Promise<FolderCleanupResult> => {
+    private deleteUnusedFolders = async (options: { candidateFolderPaths?: ReadonlySet<string>; revalidate?: boolean; reviewedParents?: ReadonlyMap<string, TFolder> } = {}): Promise<FolderCleanupResult> => {
         const { unusedFolders, skippedFolders }: { unusedFolders: TFolder[]; skippedFolders: TFolder[] } =
             options.candidateFolderPaths
                 ? Util.getUnusedFoldersFromDeletedFileParents(this.app, this, options.candidateFolderPaths)
@@ -462,10 +516,12 @@ export default class OzanClearImages extends Plugin {
             logs.push(`[=] Skipped excluded folder: ${folder.path}`);
         }
 
-        const { deletedFolders, failedFolders, logLines } = await Util.deleteFoldersInTheList(
+        const { deletedFolders, failedFolders, skippedFolders: revalidatedSkips, logLines } = await Util.deleteFoldersInTheList(
             unusedFolders,
             this,
-            this.app
+            this.app,
+            options.revalidate,
+            options.reviewedParents
         );
 
         logs.push(...logLines);
@@ -481,7 +537,7 @@ export default class OzanClearImages extends Plugin {
         return {
             deletedFolders,
             failedFolders,
-            skippedFolders: skippedFolders.length,
+            skippedFolders: skippedFolders.length + revalidatedSkips,
             foundFolders: len,
             cancelled: false,
             logLines: logs,

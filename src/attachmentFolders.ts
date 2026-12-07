@@ -1,5 +1,6 @@
 import { App, TAbstractFile, TFile, TFolder } from 'obsidian';
 
+import { manualFrontmatter, type FolderDeletionGuard } from './manualCleanup';
 import { walkFrontmatterValues } from './frontmatterWalker';
 import { getAllLinkMatchesInFile } from './linkDetector';
 import {
@@ -73,12 +74,14 @@ export interface AttachmentFolderDeletionResult {
     failedParentFolders: number;
     skippedParentFolders: number;
     logLines: string[];
+    validationError?: string;
 }
 
 export const planAttachmentFolders = async (
     app: App,
     settings: AttachmentFolderSettings,
-    ruleScope: AtomicFolderRuleScope = 'attachment'
+    ruleScope: AtomicFolderRuleScope = 'attachment',
+    strict = false
 ): Promise<AttachmentFolderPlan> => {
     const parsedRules = parseAttachmentFolderRules(getFolderRuleText(settings, ruleScope));
     if (parsedRules.error || parsedRules.rules.length === 0) {
@@ -120,8 +123,9 @@ export const planAttachmentFolders = async (
 
     let referenceEdges: ReferenceEdge[];
     try {
-        referenceEdges = await collectReferenceEdges(app);
+        referenceEdges = await collectReferenceEdges(app, strict);
     } catch (error) {
+        if (strict) throw error;
         const reason = `Reference scan failed: ${getErrorMessage(error)}`;
         return {
             deletableFolders: [],
@@ -191,7 +195,8 @@ export const deleteReviewedAttachmentFolders = async (
     reviewedFolders: readonly AttachmentFolderReviewItem[],
     reviewedRules: readonly string[],
     reviewedParentFolderPaths: readonly string[],
-    ruleScope: AtomicFolderRuleScope = 'attachment'
+    ruleScope: AtomicFolderRuleScope = 'attachment',
+    guard?: FolderDeletionGuard
 ): Promise<AttachmentFolderDeletionResult> => {
     const logLines: string[] = [];
     let deletedFolders = 0;
@@ -207,9 +212,21 @@ export const deleteReviewedAttachmentFolders = async (
     const blockedParentPaths = new Set<string>();
     const canDeleteEmptyParents = ruleScope !== 'image' || settings.clearEmptyFoldersAfterImageCleanup === true;
 
-    for (const reviewedFolder of reviewedFolders) {
+    let validationError: string | undefined;
+    for (const [index, reviewedFolder] of reviewedFolders.entries()) {
         const parentPath = reviewedFolder.emptyParentPath;
-        const currentPlan = await planAttachmentFolders(app, settings, ruleScope);
+        let currentPlan: AttachmentFolderPlan;
+        let assertStable: (() => void) | undefined;
+        try {
+            assertStable = guard?.begin();
+            currentPlan = await planAttachmentFolders(app, settings, ruleScope, !!guard);
+            assertStable?.();
+        } catch (error) {
+            validationError = getErrorMessage(error);
+            skippedFolders += reviewedFolders.length - index;
+            logLines.push(`[!] Manual folder cleanup stopped: ${validationError}`);
+            break;
+        }
         if (currentPlan.validationError || !arraysEqual(currentPlan.normalizedRules, reviewedRules)) {
             const reason = currentPlan.validationError ?? `${folderLabel} rules changed since review`;
             skippedFolders++;
@@ -226,7 +243,8 @@ export const deleteReviewedAttachmentFolders = async (
         if (
             !currentFolderPlan ||
             currentFolderPlan.fingerprint !== reviewedFolder.fingerprint ||
-            !(currentFolder instanceof TFolder)
+            !(currentFolder instanceof TFolder) ||
+            (guard && !guard.matches(reviewedFolder.path))
         ) {
             skippedFolders++;
             if (parentPath) {
@@ -239,7 +257,9 @@ export const deleteReviewedAttachmentFolders = async (
         }
 
         try {
-            await app.fileManager.trashFile(currentFolder);
+            assertStable?.();
+            const removed = await app.fileManager.trashFile(currentFolder);
+            if (guard && removed === false) throw new Error('Obsidian did not remove the folder.');
             deletedFolders++;
             if (parentPath && canDeleteEmptyParents && reviewedParentPaths.has(parentPath)) {
                 successfulParentPaths.add(parentPath);
@@ -254,7 +274,7 @@ export const deleteReviewedAttachmentFolders = async (
         }
     }
 
-    for (const parentPath of successfulParentPaths) {
+    for (const parentPath of validationError ? [] : successfulParentPaths) {
         if (blockedParentPaths.has(parentPath)) {
             skippedParentFolders++;
             logLines.push(`[=] Kept ${parentFolderLabel} ${parentPath}: a reviewed child was not deleted.`);
@@ -269,7 +289,7 @@ export const deleteReviewedAttachmentFolders = async (
         }
 
         const parentFolder = app.vault.getAbstractFileByPath(parentPath);
-        if (!(parentFolder instanceof TFolder) || parentFolder.isRoot()) {
+        if (!(parentFolder instanceof TFolder) || parentFolder.path !== parentPath || parentFolder.isRoot() || (guard && !guard.parentMatches(parentPath))) {
             skippedParentFolders++;
             logLines.push(`[=] Kept ${parentFolderLabel} ${parentPath}: it is missing, changed, or is the vault root.`);
             continue;
@@ -286,13 +306,14 @@ export const deleteReviewedAttachmentFolders = async (
             continue;
         }
 
-        if (parentFolder.children.length > 0) {
+        if ((ruleScope === 'image' && !settings.clearEmptyFoldersAfterImageCleanup) || parentFolder.children.length > 0) {
             logLines.push(`[=] Kept ${parentFolderLabel} ${parentPath}: it is not empty.`);
             continue;
         }
 
         try {
-            await app.fileManager.trashFile(parentFolder);
+            const removed = await app.fileManager.trashFile(parentFolder);
+            if (guard && removed === false) throw new Error('Obsidian did not remove the parent folder.');
             deletedParentFolders++;
             logLines.push(`[+] Moved empty ${parentFolderLabel} to Obsidian-configured trash: ${parentPath}`);
         } catch (error) {
@@ -309,6 +330,7 @@ export const deleteReviewedAttachmentFolders = async (
         failedParentFolders,
         skippedParentFolders,
         logLines,
+        validationError,
     };
 };
 
@@ -358,10 +380,11 @@ const getOutermostCandidateFolders = (
     return { candidates: error ? [] : candidates, error };
 };
 
-const collectReferenceEdges = async (app: App): Promise<ReferenceEdge[]> => {
+const collectReferenceEdges = async (app: App, strict: boolean): Promise<ReferenceEdge[]> => {
     const edges = new Map<string, ReferenceEdge>();
     const allFiles = app.vault.getFiles();
 
+    if (strict && !app.metadataCache.resolvedLinks) throw new Error('Reference metadata unavailable.');
     for (const [sourcePath, links] of Object.entries(app.metadataCache.resolvedLinks ?? {})) {
         for (const targetPath of Object.keys(links)) {
             addReferenceEdge(edges, sourcePath, targetPath);
@@ -378,9 +401,9 @@ const collectReferenceEdges = async (app: App): Promise<ReferenceEdge[]> => {
                 }
             }
 
-            const fileCache = app.metadataCache.getFileCache(sourceFile);
-            if (fileCache?.frontmatter) {
-                walkFrontmatterValues(fileCache.frontmatter, (value) => {
+            const frontmatter = strict ? manualFrontmatter(app, sourceFile, content) : app.metadataCache.getFileCache(sourceFile)?.frontmatter;
+            if (frontmatter) {
+                walkFrontmatterValues(frontmatter, (value) => {
                     const wikiLinkMatch = value.match(FRONTMATTER_WIKI_LINK_REGEX);
                     const reference = wikiLinkMatch ? wikiLinkMatch[1] : value;
                     for (const targetPath of resolveReferenceTargets(app, reference, sourceFile.path, allFiles)) {
@@ -391,11 +414,12 @@ const collectReferenceEdges = async (app: App): Promise<ReferenceEdge[]> => {
         } else if (sourceFile.extension === 'canvas') {
             const content = await app.vault.read(sourceFile);
             const canvasData = JSON.parse(content) as CanvasData;
-            if (canvasData.nodes !== undefined && !Array.isArray(canvasData.nodes)) {
+            if (!canvasData || typeof canvasData !== 'object' || (strict ? !Array.isArray(canvasData.nodes) : canvasData.nodes !== undefined && !Array.isArray(canvasData.nodes))) {
                 throw new Error(`Invalid canvas nodes in ${sourceFile.path}`);
             }
 
             for (const node of canvasData.nodes ?? []) {
+                if (strict && (!node || typeof node !== 'object' || (node.type === 'file' && !isCanvasFileNode(node)) || (node.type === 'text' && !isCanvasTextNode(node)))) throw new Error(`Invalid canvas node in ${sourceFile.path}`);
                 if (isCanvasFileNode(node)) {
                     for (const targetPath of resolveReferenceTargets(app, node.file, sourceFile.path, allFiles)) {
                         addReferenceEdge(edges, sourceFile.path, targetPath);

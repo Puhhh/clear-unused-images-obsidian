@@ -13,6 +13,7 @@ import {
 } from './referenceUtils';
 import { walkFrontmatterValues } from './frontmatterWalker';
 import { isPathInsideFolder } from './attachmentFolders';
+import { manualFrontmatter, type FileDeletionCheck } from './manualCleanup';
 
 /* ------------------ Image Handlers  ------------------ */
 
@@ -44,7 +45,8 @@ export const getUnusedAttachments = async (
     app: App,
     type: 'image' | 'all',
     plugin?: OzanClearImages,
-    atomicFolderPaths: ReadonlySet<string> = new Set<string>()
+    atomicFolderPaths: ReadonlySet<string> = new Set<string>(),
+    strict = false
 ): Promise<UnusedAttachmentsResult> => {
     const atomicFolderPathList = [...atomicFolderPaths];
     const allAttachmentsInVault: TFile[] = getAttachmentsInVault(app, type).filter(
@@ -54,7 +56,7 @@ export const getUnusedAttachments = async (
     const excludedAttachments: TFile[] = [];
 
     // Get Used Attachments in All Markdown Files
-    const usedAttachmentsSet = await getAttachmentPathSetForVault(app, type);
+    const usedAttachmentsSet = await getAttachmentPathSetForVault(app, type, strict);
 
     // Compare All Attachments vs Used Attachments, holding back anything protected by an exclusion setting
     allAttachmentsInVault.forEach((attachment) => {
@@ -127,9 +129,10 @@ const getAttachmentsInVault = (app: App, type: 'image' | 'all'): TFile[] => {
 };
 
 // New Method for Getting All Used Attachments
-const getAttachmentPathSetForVault = async (app: App, type: 'image' | 'all'): Promise<Set<string>> => {
+const getAttachmentPathSetForVault = async (app: App, type: 'image' | 'all', strict: boolean): Promise<Set<string>> => {
     const attachmentsSet: Set<string> = new Set();
     const resolvedLinks: Record<string, Record<string, number>> = app.metadataCache.resolvedLinks;
+    if (strict && !resolvedLinks) throw new Error('Reference metadata unavailable.');
     if (resolvedLinks) {
         for (const links of Object.values(resolvedLinks)) {
             for (const filePath of Object.keys(links)) {
@@ -146,23 +149,31 @@ const getAttachmentPathSetForVault = async (app: App, type: 'image' | 'all'): Pr
         // Check Frontmatter for md files and additional links that might be missed in resolved links
         if (obsFile.extension === 'md') {
             // Frontmatter
+            const content = strict ? await app.vault.read(obsFile) : undefined;
             const fileCache = app.metadataCache.getFileCache(obsFile);
-            if (fileCache.frontmatter) {
-                collectFrontmatterAttachmentReferences(fileCache.frontmatter, app, obsFile.path, attachmentsSet, type);
+            if (!fileCache) throw new Error(`Metadata unavailable: ${obsFile.path}`);
+            const frontmatter = strict ? manualFrontmatter(app, obsFile, content ?? '') : fileCache.frontmatter;
+            if (frontmatter) {
+                collectFrontmatterAttachmentReferences(frontmatter, app, obsFile.path, attachmentsSet, type);
             }
             // Any Additional Link
-            const linkMatches: LinkMatch[] = await getAllLinkMatchesInFile(obsFile, app);
+            const linkMatches: LinkMatch[] = await getAllLinkMatchesInFile(obsFile, app, content);
             for (const linkMatch of linkMatches) {
                 addToSet(attachmentsSet, linkMatch.linkText);
             }
         }
         // Check Canvas for links
         else if (obsFile.extension === 'canvas') {
-            const fileRead = await app.vault.cachedRead(obsFile);
+            const fileRead = strict ? await app.vault.read(obsFile) : await app.vault.cachedRead(obsFile);
             try {
                 const canvasData = JSON.parse(fileRead) as CanvasData;
+                if (strict && (!isObjectRecord(canvasData) || !Array.isArray(canvasData.nodes))) {
+                    throw new Error(`Invalid canvas nodes in ${obsFile.path}`);
+                }
                 if (Array.isArray(canvasData.nodes) && canvasData.nodes.length > 0) {
-                    for (const node of canvasData.nodes) {
+                    const nodes: unknown[] = canvasData.nodes;
+                    for (const node of nodes) {
+                        if (strict && (!isObjectRecord(node) || (node.type === 'file' && !isCanvasFileNode(node)) || (node.type === 'text' && !isCanvasTextNode(node)))) throw new Error(`Invalid canvas node in ${obsFile.path}`);
                         // node.type: 'text' | 'file'
                         if (isCanvasFileNode(node)) {
                             addToSet(attachmentsSet, node.file);
@@ -175,6 +186,7 @@ const getAttachmentPathSetForVault = async (app: App, type: 'image' | 'all'): Pr
                     }
                 }
             } catch (error) {
+                if (strict) throw new Error(`Reference scan failed in ${obsFile.path}: ${getErrorMessage(error)}`);
                 console.warn(`Failed to parse canvas file: ${obsFile.path}`, error);
             }
         }
@@ -188,8 +200,10 @@ const getAttachmentPathSetForVault = async (app: App, type: 'image' | 'all'): Pr
 export const deleteFilesInTheList = async (
     fileList: TFile[],
     plugin: OzanClearImages,
-    app: App
+    app: App,
+    check?: FileDeletionCheck
 ): Promise<{
+    validationError?: string;
     deletedImages: number;
     skippedImages: number;
     failedImages: number;
@@ -201,14 +215,37 @@ export const deleteFilesInTheList = async (
     let failedImages = 0;
     const deletedParentFolderPaths = new Set<string>();
     const logLines: string[] = [];
-    for (const file of fileList) {
+    let validationError: string | undefined;
+    for (const [index, file] of fileList.entries()) {
+        if (check) {
+            try {
+                const validate = await check(file);
+                const reason = validate();
+                if (reason) {
+                    skippedImages++;
+                    logLines.push(`[=] Kept ${file.path}: ${reason}; rerun cleanup.`);
+                    continue;
+                }
+            } catch (error) {
+                validationError = getErrorMessage(error);
+                skippedImages += fileList.length - index;
+                logLines.push(`[!] Manual cleanup stopped: ${validationError}`);
+                break;
+            }
+        }
         if (fileIsExcluded(file, plugin)) {
             skippedImages++;
             logLines.push(`[=] Skipped excluded file: ${file.path}`);
         } else {
+            if (!file.parent) {
+                skippedImages++;
+                logLines.push(`[=] Kept detached file: ${file.path}`);
+                continue;
+            }
             const parentFolderPath = file.parent.path;
             try {
-                await app.fileManager.trashFile(file);
+                const removed = await app.fileManager.trashFile(file);
+                if (check && removed === false) throw new Error('Obsidian did not remove the file.');
                 logLines.push(`[+] Moved to Obsidian-configured trash: ${file.path}`);
 
                 deletedImages++;
@@ -219,21 +256,34 @@ export const deleteFilesInTheList = async (
             }
         }
     }
-    return { deletedImages, skippedImages, failedImages, deletedParentFolderPaths: [...deletedParentFolderPaths], logLines };
+    return { validationError, deletedImages, skippedImages, failedImages, deletedParentFolderPaths: [...deletedParentFolderPaths], logLines };
 };
 
 export const deleteFoldersInTheList = async (
     folderList: TFolder[],
-    _plugin: OzanClearImages,
-    app: App
-): Promise<{ deletedFolders: number; failedFolders: number; logLines: string[] }> => {
+    plugin: OzanClearImages,
+    app: App,
+    revalidate = false,
+    reviewedParents?: ReadonlyMap<string, TFolder>
+): Promise<{ deletedFolders: number; failedFolders: number; skippedFolders: number; logLines: string[] }> => {
     let deletedFolders = 0;
     let failedFolders = 0;
     const logLines: string[] = [];
+    let skippedFolders = 0;
+    const paths = new Map(folderList.map((folder) => [folder, folder.path]));
 
     for (const folder of folderList) {
+        if (revalidate && (app.vault.getAbstractFileByPath(paths.get(folder) ?? '') !== folder ||
+            (reviewedParents && reviewedParents.get(folder.path) !== folder) ||
+            folder.path !== paths.get(folder) || folder.isRoot() || folder.children.length > 0 ||
+            !plugin.settings.clearEmptyFoldersAfterImageCleanup || folderIsInExcludedFolderTree(folder, plugin))) {
+            skippedFolders++;
+            logLines.push(`[=] Kept changed or protected parent folder: ${paths.get(folder) ?? folder.path}`);
+            continue;
+        }
         try {
-            await app.fileManager.trashFile(folder);
+            const removed = await app.fileManager.trashFile(folder);
+            if (revalidate && removed === false) throw new Error('Obsidian did not remove the folder.');
             logLines.push(`[+] Moved folder to Obsidian-configured trash: ${folder.path}`);
 
             deletedFolders++;
@@ -243,7 +293,7 @@ export const deleteFoldersInTheList = async (
         }
     }
 
-    return { deletedFolders, failedFolders, logLines };
+    return { deletedFolders, failedFolders, skippedFolders, logLines };
 };
 
 // Check if File is Protected by Any Exclusion Setting (folder or extension)
@@ -260,6 +310,7 @@ const fileHasExcludedExtension = (file: TFile, plugin: OzanClearImages): boolean
 const fileIsInExcludedFolder = (file: TFile, plugin: OzanClearImages): boolean => {
     const excludedFoldersSettings = plugin.settings.excludedFolders;
     const excludeSubfolders = plugin.settings.excludeSubfolders;
+    if (!file.parent) return true;
     if (excludedFoldersSettings === '') {
         return false;
     } else {
@@ -377,7 +428,7 @@ const isObjectRecord = (value: unknown): value is Record<string, unknown> => {
     return typeof value === 'object' && value !== null;
 };
 
-const isCanvasFileNode = (node: CanvasNode): node is CanvasFileNode => {
+const isCanvasFileNode = (node: unknown): node is CanvasFileNode => {
     if (!isObjectRecord(node)) {
         return false;
     }
@@ -385,7 +436,7 @@ const isCanvasFileNode = (node: CanvasNode): node is CanvasFileNode => {
     return node.type === 'file' && typeof node.file === 'string';
 };
 
-const isCanvasTextNode = (node: CanvasNode): node is CanvasTextNode => {
+const isCanvasTextNode = (node: unknown): node is CanvasTextNode => {
     if (!isObjectRecord(node)) {
         return false;
     }

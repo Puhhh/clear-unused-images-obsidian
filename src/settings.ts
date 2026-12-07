@@ -19,7 +19,6 @@ export interface OzanClearImagesSettings {
     autoCleanEveryXMinutes: boolean;
     autoCleanIntervalMinutes: number;
     clearEmptyFoldersAfterImageCleanup: boolean;
-    reviewImageFolderCleanup: boolean;
     imageFolderRules: string;
     attachmentFolderSuffixes: string;
 }
@@ -45,7 +44,6 @@ export const DEFAULT_SETTINGS: OzanClearImagesSettings = {
     autoCleanEveryXMinutes: AUTO_CLEAN_EVERY_X_MINUTES_DEFAULT,
     autoCleanIntervalMinutes: AUTO_CLEAN_INTERVAL_MINUTES_DEFAULT,
     clearEmptyFoldersAfterImageCleanup: false,
-    reviewImageFolderCleanup: true,
     imageFolderRules: '',
     attachmentFolderSuffixes: '',
 };
@@ -124,15 +122,6 @@ export class OzanClearImagesSettingsTab extends PluginSettingTab {
                         },
                     },
                     {
-                        name: 'Review image folder cleanup',
-                        desc: 'Review unused images and matching image folders before a manual cleanup deletes them. Turning this off skips the preview and may move loose images, whole matching folders (including Markdown and other files), and eligible empty direct parents to Obsidian-configured trash. Automatic cleanup still ignores image folder rules.',
-                        aliases: ['confirm image cleanup', 'folder cleanup preview', 'review unused images'],
-                        control: {
-                            type: 'toggle',
-                            key: 'reviewImageFolderCleanup',
-                        },
-                    },
-                    {
                         name: 'Image folder rules',
                         desc: 'Select atomic folders during manual clear unused images. Use a case-sensitive parent path such as attachments, a recursive parent such as **/attachments, or an anchored safe regular expression. Matching folders must contain an image. Automatic image cleanup never uses these rules.',
                         aliases: ['folder images', 'atomic image folders', 'image folder paths', 'image regex', 'recursive folders'],
@@ -192,7 +181,6 @@ export class OzanClearImagesSettingsTab extends PluginSettingTab {
             case 'autoCleanOnVaultLoad':
             case 'autoCleanEveryXMinutes':
             case 'clearEmptyFoldersAfterImageCleanup':
-            case 'reviewImageFolderCleanup':
             case 'excludeSubfolders':
                 if (typeof value !== 'boolean') {
                     return;
@@ -310,18 +298,6 @@ export class OzanClearImagesSettingsTab extends PluginSettingTab {
                         }
                         this.plugin.refreshPeriodicCleanup();
                     })
-            );
-
-        new Setting(containerEl)
-            .setName('Review image folder cleanup')
-            .setDesc(
-                'Review unused images and matching image folders before a manual cleanup deletes them. Turning this off skips the preview and may move loose images, whole matching folders (including Markdown and other files), and eligible empty direct parents to Obsidian-configured trash. Automatic cleanup still ignores image folder rules.'
-            )
-            .addToggle((toggle) =>
-                toggle.setValue(this.plugin.settings.reviewImageFolderCleanup !== false).onChange((value) => {
-                    this.plugin.settings.reviewImageFolderCleanup = value;
-                    void this.plugin.saveSettings();
-                })
             );
 
         new Setting(containerEl)

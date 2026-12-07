@@ -4,6 +4,23 @@ All notable changes to this fork are documented in this file.
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-07
+
+### Added
+
+- Selective review for manual image and attachment cleanup with per-item checkboxes, select-all/clear-selection controls, image thumbnails, in-modal enlargement, and selected content sizes.
+- Read-only expansion of complete atomic-folder contents, including Markdown and non-image attachments, with whole-folder selection.
+
+### Changed
+
+- Manual image cleanup, including the ribbon action, now always requires review when deletable candidates exist. Removed the image-folder review bypass; legacy saved values cannot disable review.
+- Unchecking an item keeps it only for the current run. Startup and periodic cleanup retain their existing noninteractive policy.
+
+### Security
+
+- Manual cleanup revalidates the selected original objects and current references/exclusions before deletion. Stale or protected objects are kept; incomplete reference scans stop remaining deletion without expanding the approved set.
+- Image previews use local vault resources without interpreting attachment markup, load on demand, and fall back for unsupported, oversized, missing, or undecodable content.
+
 ## [1.11.1] - 2026-12-06
 
 ### Added

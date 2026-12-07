@@ -15,36 +15,15 @@ describe('plugin settings defaults', () => {
         expect(settingsSource).toMatch(/clearEmptyFoldersAfterImageCleanup:\s*false/);
     });
 
-    it('keeps image folder cleanup review enabled by default', () => {
-        expect(DEFAULT_SETTINGS.reviewImageFolderCleanup).toBe(true);
-    });
-
-    it.each([
-        ['missing', {}],
-        ['null', { reviewImageFolderCleanup: null }],
-        ['string false', { reviewImageFolderCleanup: 'false' }],
-    ])('fails closed when the persisted review setting is %s', async (_label, loadedSettings) => {
-        const plugin = new OzanClearImages(
-            {} as ConstructorParameters<typeof OzanClearImages>[0],
-            {} as ConstructorParameters<typeof OzanClearImages>[1]
-        );
-        plugin.loadData = vi.fn(async () => loadedSettings);
-
+    it.each([false, true, null, 'false', undefined])('tolerates legacy review preference %s without losing other settings', async (value) => {
+        const plugin = new OzanClearImages({} as never, {} as never);
+        plugin.loadData = vi.fn(async () => ({ reviewImageFolderCleanup: value, excludedExtensions: 'pdf' }));
         await plugin.loadSettings();
-
-        expect(plugin.settings.reviewImageFolderCleanup).toBe(true);
-    });
-
-    it('allows only literal false to disable image folder cleanup review', async () => {
-        const plugin = new OzanClearImages(
-            {} as ConstructorParameters<typeof OzanClearImages>[0],
-            {} as ConstructorParameters<typeof OzanClearImages>[1]
-        );
-        plugin.loadData = vi.fn(async () => ({ reviewImageFolderCleanup: false }));
-
-        await plugin.loadSettings();
-
-        expect(plugin.settings.reviewImageFolderCleanup).toBe(false);
+        expect(plugin.settings.excludedExtensions).toBe('pdf');
+        const tab = new OzanClearImagesSettingsTab({} as App, plugin);
+        plugin.saveSettings = vi.fn();
+        await tab.setControlValue('reviewImageFolderCleanup', false);
+        expect(plugin.saveSettings).not.toHaveBeenCalled();
     });
 
     it('uses Obsidian-configured trash by default', () => {
@@ -93,7 +72,6 @@ describe('plugin settings defaults', () => {
             'Clean images every X minutes',
             'Clear empty folders after image cleanup',
             'Cleanup interval in minutes',
-            'Review image folder cleanup',
             'Image folder rules',
             'Attachment folder rules',
             'Excluded folder full paths',
@@ -123,8 +101,8 @@ describe('plugin settings defaults', () => {
         expect(plugin.settings.ribbonIcon).toBe(true);
         expect(plugin.refreshIconRibbon).toHaveBeenCalledTimes(1);
         await settingsTab.setControlValue('reviewImageFolderCleanup', false);
-        expect(plugin.settings.reviewImageFolderCleanup).toBe(false);
-        expect(plugin.saveSettings).toHaveBeenCalledTimes(4);
+        expect(plugin.settings).not.toHaveProperty('reviewImageFolderCleanup');
+        expect(plugin.saveSettings).toHaveBeenCalledTimes(3);
     });
 
     it('rejects unknown or wrongly typed declarative setting values', async () => {

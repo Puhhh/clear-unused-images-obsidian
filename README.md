@@ -1,7 +1,7 @@
 # Clear Unused Images Plus
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-1.11.1-blue)](./manifest.json)
+[![Version](https://img.shields.io/badge/version-1.12.0-blue)](./manifest.json)
 [![Obsidian](https://img.shields.io/badge/Obsidian-1.8.10%2B-7c3aed?logo=obsidian&logoColor=white)](https://obsidian.md/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Tests](https://img.shields.io/badge/tests-vitest-6E9F18?logo=vitest&logoColor=white)](https://vitest.dev/)
@@ -34,13 +34,13 @@ All plugin features remain free.
 - Supports markdown links, wikilinks, canvas-linked files, and supported frontmatter image references
 - Searchable plugin settings in Obsidian 1.13.0 and newer
 - Deletes files and folders through Obsidian-configured trash
-- Mandatory review before broader attachment cleanup, with optional cleanup logs
+- Mandatory selective review before both manual image and attachment cleanup, with optional cleanup logs
 - Separate folder rules for treating image-containing folders as atomic units during manual image cleanup
 - Configurable suffix, parent path, and regular expression rules for treating folder-based attachments as atomic cleanup units
 - Optional cleanup once after vault load
 - Optional recurring cleanup every configured number of minutes
 - Optional empty-folder cleanup after deleted images leave folders empty
-- Optional review bypass for manual image-folder cleanup, with review enabled by default
+- Image thumbnails with in-modal enlargement, whole-folder selection, and selected content sizes
 - Excluded folder paths with optional subfolder matching
 - Excluded file extensions to always keep certain file types (e.g. unlinked PDFs)
 - Separate commands for unused images, broader unused attachments, and empty folders
@@ -59,8 +59,9 @@ All plugin features remain free.
 
 1. Set Obsidian's file deletion preference to system trash or local `.trash`.
 2. Run `Clear unused images` from the Command Palette.
-3. Review the cleanup log after deletion completes.
-4. Add excluded folders if the plugin reports files you want to keep outside normal note references.
+3. Inspect the review, uncheck anything to keep, and move the selected items using your Obsidian deletion preference.
+4. Review the cleanup log after deletion completes.
+5. Add excluded folders if the plugin reports files you want to keep outside normal note references.
 
 ## Usage
 
@@ -71,11 +72,11 @@ Deleted files and folders follow Obsidian's own file deletion preference:
 
 The plugin provides three cleanup commands:
 
-- `Clear unused images` checks only image files. It is limited to jpg, jpeg, png, gif, svg, bmp, and webp. When image folder rules are configured, a manual run also reviews matching image-containing folders as atomic units.
+- `Clear unused images` checks only image files. It is limited to jpg, jpeg, png, gif, svg, bmp, and webp. Every manual run with deletable candidates opens a selective review. When image folder rules are configured, matching image-containing folders are also reviewed as atomic units.
 - `Clear unused attachments` checks all non-note attachments in the vault, not just images. This can include PDFs, audio, video, archives, and other non-markdown files. When attachment folder rules are configured, it also reviews each selected folder and its descendants as one atomic attachment unit.
 - `Clear unused folders` removes empty folders recursively, starting with the deepest folders first. It follows Obsidian's file deletion preference and keeps folders under excluded folder paths.
 
-Use `Clear unused images` for routine image cleanup. Use `Clear unused attachments` more carefully because it has a wider scope: it can move any unreferenced non-note attachment, or every descendant of an approved matching attachment folder, to trash. The attachment cleanup flow always shows a review modal before deletion. Use `Clear unused folders` after file cleanup if you want to remove empty folder structure left behind, or enable `Clear empty folders after image cleanup` to do that automatically.
+Use `Clear unused images` for routine image cleanup. Use `Clear unused attachments` more carefully because it has a wider scope: it can move any unreferenced non-note attachment, or every descendant of an approved matching attachment folder, to trash. Both manual image and attachment cleanup show a selective review before deletion. Use `Clear unused folders` after file cleanup if you want to remove empty folder structure left behind, or enable `Clear empty folders after image cleanup` to do that automatically.
 
 You can run cleanup from the ribbon icon or from the Command Palette with `Ctrl/Cmd + P`.
 
@@ -91,6 +92,18 @@ If all images are still used, the plugin reports that nothing was deleted:
 
 ![Nothing deleted](docs/assets/nothing-deleted.png)
 
+### Selective Review
+
+Both manual cleanup commands and the ribbon image action open the same review when there are deletable candidates. All eligible files and atomic folders start selected. Uncheck items to keep them for this run, or use `Select all` and `Clear selection`. An empty selection disables the deletion action. Unchecking does not create an exclusion: eligible objects start selected again on the next run. Protected objects are read-only.
+
+Each file shows its name, vault path, size, and an image thumbnail or file-type icon. Click an image preview to enlarge it inside the review; `Back to list` or Escape returns to the list with selection preserved. Escape outside an enlarged preview, Cancel, and closing the review cancel cleanup. Previews load near the visible area and in expanded folders. Missing or undecodable images and images larger than 20 MiB use a fallback; they remain selectable. Other attachment types do not have an embedded document viewer.
+
+Atomic folders have one checkbox for their complete contents, including Markdown notes, other attachments, and nested folders. Expand a folder to inspect descendants and preview its images; descendants cannot be selected individually. The selected content size includes each selected file once, including all files inside selected folders. This is the volume being moved, not a promise of immediate freed space: trash can still occupy disk space. Conditional empty direct parents are listed separately.
+
+Before manual deletion, the plugin rechecks references, exclusions, and reviewed file/folder snapshots. Changed, renamed, replaced, newly referenced, or newly protected objects are kept and reported; run cleanup again to review them. New candidates found during revalidation are never added to your selection. If required metadata or reference sources cannot be read or a Canvas cannot be parsed, manual deletion stops and reports the failure and any already completed deletions. These checks do not provide a transaction against concurrent external edits.
+
+An unchecked surviving folder keeps its parent. Empty-parent cleanup only considers authorized direct parents of successfully deleted selected units, follows the existing image empty-folder setting where applicable, and never cascades to higher ancestors. Startup/periodic cleanup policy and the standalone empty-folder command are unchanged.
+
 ### Image Folders
 
 Use `Image folder rules` to treat selected folders and everything inside them as atomic image units during manual `Clear unused images`. The rule syntax is the same as `Attachment folder rules`: case-insensitive suffixes, case-sensitive parent paths, exact-name recursive parents, and anchored case-sensitive regular expressions.
@@ -98,8 +111,7 @@ Use `Image folder rules` to treat selected folders and everything inside them as
 For example, the parent path rule `attachments` selects each immediate child folder under `attachments`, but not the parent itself or deeper folders separately. A matching folder is considered only when it contains at least one jpg, jpeg, png, gif, svg, bmp, or webp descendant.
 
 - Image folder rules apply only to manual `Clear unused images`. Vault-load and periodic cleanup never plan or delete matching folders.
-- By default, a manual run with configured image folder rules opens the review modal before deleting any unused image or selected folder.
-- `Review image folder cleanup` can disable that preview for manual image cleanup. When it is off, loose unused images, whole matching folders (including Markdown and non-image descendants), and eligible empty direct parents may move to Obsidian-configured trash without confirmation. `Clear unused attachments` still always requires review, and automatic cleanup still ignores image folder rules.
+- Every manual image cleanup with deletable candidates opens the review, with or without image folder rules. The former `Review image folder cleanup` bypass is retired; existing saved values do not suppress review. Automatic cleanup continues to run without review and ignores image folder rules.
 - The review shows every descendant that would move to trash, including Markdown files, non-image files, and nested folders. Protected folders appear with the reason they were kept.
 - Any reference from outside the selected folder to any descendant keeps the whole folder out of trash. The folder is listed as protected only when it also contains at least one file that nothing in the vault references; a folder whose every file is referenced is treated as used and shows no protected notice. References between descendants inside the same folder do not protect it.
 - Excluded folder intersections, excluded file extensions, reference-scan failures, and invalid rules protect or stop cleanup using the same safeguards as attachment folder cleanup.
