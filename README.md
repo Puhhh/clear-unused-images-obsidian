@@ -14,12 +14,6 @@ This project is a maintained fork of [`oz-clear-unused-images`](https://github.c
 
 See [CHANGELOG.md](./CHANGELOG.md) for release history.
 
-## Support development
-
-If you find this plugin useful, consider supporting its development.
-
-[![Support my work](docs/assets/support-my-work.svg)](https://github.com/Puhhh#support-my-work)
-
 All plugin features remain free.
 
 ## Screenshots

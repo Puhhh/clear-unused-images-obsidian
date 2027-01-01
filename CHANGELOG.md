@@ -23,10 +23,6 @@ All notable changes to this fork are documented in this file.
 
 ## [1.11.1] - 2026-12-06
 
-### Added
-
-- Added optional development support links; all plugin features remain free.
-
 ### Security
 
 - Updated development dependencies and the Obsidian ESLint plugin to resolve current security advisories while preserving plugin behavior and Obsidian 1.8.10 compatibility.
